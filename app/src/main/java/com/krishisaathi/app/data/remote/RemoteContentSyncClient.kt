@@ -31,7 +31,6 @@ sealed interface RegistrationUploadResult {
     data class NetworkError(val exception: Exception) : RegistrationUploadResult
 }
 
-@Serializable
 // ---- Remote Content Sync DTOs (strictly matching Supabase public schema) ----
 
 @Serializable
@@ -324,6 +323,15 @@ open class RemoteContentSyncClient(
         try {
             val cropCategories = decodeTable<SupabaseCropCategoryDto>(client, "crop_categories")
             val crops = decodeTable<SupabaseCropDto>(client, "crops")
+            // Never replace a working offline cache with an empty response. An empty
+            // result usually means the project is unseeded or its RLS policy is wrong.
+            if (cropCategories.isEmpty() || crops.isEmpty()) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "Supabase returned no published crop categories or crops; local cache was preserved."
+                    )
+                )
+            }
             val cropVarieties = decodeTable<SupabaseCropVarietyDto>(client, "crop_variety_requirements")
             val cropImages = decodeTable<SupabaseCropImageDto>(client, "crop_images")
             val videos = decodeTable<SupabaseEducationalVideoDto>(client, "educational_videos")
