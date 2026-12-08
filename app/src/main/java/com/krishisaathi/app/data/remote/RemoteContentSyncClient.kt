@@ -31,18 +31,6 @@ sealed interface RegistrationUploadResult {
     data class NetworkError(val exception: Exception) : RegistrationUploadResult
 }
 
-@Serializable
-private data class SupabaseFarmerProfilePayload(
-    val phone: String,
-    @SerialName("full_name") val fullName: String,
-    @SerialName("mpin_hash") val mpinHash: String = "bakaiya_app_no_auth",
-    val municipality: String,
-    @SerialName("ward_number") val wardNumber: Int,
-    @SerialName("tole_village") val toleVillage: String = "",
-    @SerialName("consent_status") val consentStatus: Boolean = false,
-    @SerialName("registered_at") val registeredAt: Long = 0
-)
-
 // ---- Remote Content Sync DTOs (strictly matching Supabase public schema) ----
 
 @Serializable
@@ -335,6 +323,15 @@ open class RemoteContentSyncClient(
         try {
             val cropCategories = decodeTable<SupabaseCropCategoryDto>(client, "crop_categories")
             val crops = decodeTable<SupabaseCropDto>(client, "crops")
+            // Never replace a working offline cache with an empty response. An empty
+            // result usually means the project is unseeded or its RLS policy is wrong.
+            if (cropCategories.isEmpty() || crops.isEmpty()) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "Supabase returned no published crop categories or crops; local cache was preserved."
+                    )
+                )
+            }
             val cropVarieties = decodeTable<SupabaseCropVarietyDto>(client, "crop_variety_requirements")
             val cropImages = decodeTable<SupabaseCropImageDto>(client, "crop_images")
             val videos = decodeTable<SupabaseEducationalVideoDto>(client, "educational_videos")
@@ -383,7 +380,9 @@ open class RemoteContentSyncClient(
         withContext(Dispatchers.IO) {
             when (val edgeOutcome = tryEdgeFunctionRegistration(registration)) {
                 is EdgeAttemptResult.Done -> edgeOutcome.result
-                EdgeAttemptResult.FunctionNotDeployed -> tryDirectPostgrestUpsert(registration)
+                EdgeAttemptResult.FunctionNotDeployed -> RegistrationUploadResult.ServerError(
+                    "Supabase register-farmer Edge Function is not deployed. Deploy it before retrying registration."
+                )
             }
         }
 
@@ -456,36 +455,6 @@ open class RemoteContentSyncClient(
             }
         } catch (e: Exception) {
             EdgeAttemptResult.Done(RegistrationUploadResult.NetworkError(e))
-        }
-    }
-
-    private suspend fun tryDirectPostgrestUpsert(registration: FarmerRegistration): RegistrationUploadResult {
-        val client = supabaseClient ?: return RegistrationUploadResult.NetworkError(
-            IllegalStateException("Supabase client unavailable")
-        )
-        return try {
-            val payload = SupabaseFarmerProfilePayload(
-                phone = registration.phoneNumber,
-                fullName = registration.fullName,
-                municipality = registration.municipality,
-                wardNumber = registration.wardNumber,
-                toleVillage = registration.toleVillage,
-                consentStatus = registration.consentStatus,
-                registeredAt = registration.registeredAt
-            )
-            client.from("farmer_profiles").upsert(payload) {
-                onConflict = "phone"
-            }
-            RegistrationUploadResult.Success
-        } catch (e: Exception) {
-            val msg = e.message.orEmpty()
-            if (msg.contains("409") || msg.contains("duplicate", ignoreCase = true)) {
-                RegistrationUploadResult.AlreadyRegistered
-            } else if (msg.contains("401") || msg.contains("403") || msg.contains("400") || msg.contains("422")) {
-                RegistrationUploadResult.ServerError("PostgREST rejected farmer_profiles upsert: $msg")
-            } else {
-                RegistrationUploadResult.NetworkError(e)
-            }
         }
     }
 

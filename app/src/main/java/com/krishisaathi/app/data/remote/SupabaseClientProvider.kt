@@ -4,10 +4,13 @@ import com.krishisaathi.app.BuildConfig
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.postgrest.Postgrest
+import java.net.URI
 
 /**
- * Initializes and provides an optional SupabaseClient instance configured with PostgREST.
- * Returns null safely when credentials are absent or URL is not HTTPS so offline mode never fails.
+ * Creates the public Android Supabase client.
+ *
+ * Only the project URL and public anon/publishable key belong in the app.
+ * Service-role keys must remain in server-side Edge Function secrets.
  */
 object SupabaseClientProvider {
 
@@ -17,15 +20,24 @@ object SupabaseClientProvider {
     ): SupabaseClient? {
         val trimmedUrl = url.trim()
         val trimmedKey = key.trim()
-        if (!trimmedUrl.startsWith("https://") ||
-            trimmedKey.isEmpty() ||
-            trimmedKey == "placeholder_anon_key"
-        ) {
-            return null
-        }
+
+        val parsedUrl = runCatching { URI(trimmedUrl) }.getOrNull()
+        val validUrl = parsedUrl != null &&
+            parsedUrl.scheme.equals("https", ignoreCase = true) &&
+            !parsedUrl.host.isNullOrBlank() &&
+            parsedUrl.userInfo == null &&
+            parsedUrl.query == null &&
+            parsedUrl.fragment == null
+
+        val validPublicKey = trimmedKey.isNotEmpty() &&
+            trimmedKey != "placeholder_anon_key" &&
+            !trimmedKey.startsWith("sb_secret_") &&
+            !trimmedKey.any(Char::isWhitespace)
+
+        if (!validUrl || !validPublicKey) return null
 
         return createSupabaseClient(
-            supabaseUrl = trimmedUrl,
+            supabaseUrl = trimmedUrl.trimEnd('/'),
             supabaseKey = trimmedKey
         ) {
             install(Postgrest)

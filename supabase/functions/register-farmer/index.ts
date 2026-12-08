@@ -4,6 +4,7 @@ const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
     "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
 interface RegistrationPayload {
@@ -13,7 +14,17 @@ interface RegistrationPayload {
   ward_number: number;
   tole_village?: string;
   consent_status: boolean;
-  registered_at: number;
+  registered_at?: number;
+}
+
+function jsonResponse(
+  body: Record<string, unknown>,
+  status = 200,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
 }
 
 function validatePhone(phone: string): boolean {
@@ -21,172 +32,142 @@ function validatePhone(phone: string): boolean {
   return /^(97|98)\d{8}$/.test(cleaned);
 }
 
-function validatePayload(body: RegistrationPayload): string | null {
-  if (!body.full_name || body.full_name.trim().length === 0) {
-    return "कृपया किसानको नाम लेख्नुहोस्।";
+function validatePayload(value: unknown): {
+  payload?: RegistrationPayload;
+  error?: string;
+} {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "Invalid request body." };
   }
-  if (!body.phone || !validatePhone(body.phone)) {
-    return "कृपया ९८ वा ९७ बाट सुरु हुने १० अंकको मान्य नेपाली मोबाइल नम्बर लेख्नुहोस्।";
+
+  const body = value as Record<string, unknown>;
+  const fullName = typeof body.full_name === "string" ? body.full_name.trim() : "";
+  const phone = typeof body.phone === "string" ? body.phone : "";
+  const municipality =
+    typeof body.municipality === "string" ? body.municipality.trim() : "";
+  const toleVillage =
+    typeof body.tole_village === "string" ? body.tole_village.trim() : "";
+  const wardNumber = Number(body.ward_number);
+
+  if (fullName.length < 2 || fullName.length > 150) {
+    return { error: "कृपया मान्य किसानको नाम लेख्नुहोस्।" };
   }
-  if (
-    !body.ward_number ||
-    body.ward_number < 1 ||
-    body.ward_number > 12
-  ) {
-    return "कृपया वडा नम्बर छान्नुहोस्।";
+  if (!validatePhone(phone)) {
+    return {
+      error: "कृपया ९८ वा ९७ बाट सुरु हुने १० अंकको मान्य नेपाली मोबाइल नम्बर लेख्नुहोस्।",
+    };
   }
-  if (!body.municipality || body.municipality.trim().length === 0) {
-    return "गाउँपालिकाको नाम आवश्यक छ।";
+  if (!Number.isInteger(wardNumber) || wardNumber < 1 || wardNumber > 12) {
+    return { error: "कृपया वडा नम्बर छान्नुहोस्।" };
+  }
+  if (!municipality || municipality.length > 100) {
+    return { error: "गाउँपालिकाको मान्य नाम आवश्यक छ।" };
+  }
+  if (toleVillage.length > 200) {
+    return { error: "टोल वा गाउँको नाम धेरै लामो भयो।" };
   }
   if (body.consent_status !== true) {
-    return "कृपया सहमति दिनुहोस्।";
+    return { error: "कृपया सहमति दिनुहोस्।" };
   }
-  return null;
+
+  const suppliedTimestamp = Number(body.registered_at);
+  return {
+    payload: {
+      full_name: fullName,
+      phone: phone.replace(/[^0-9]/g, ""),
+      municipality,
+      ward_number: wardNumber,
+      tole_village: toleVillage,
+      consent_status: true,
+      registered_at:
+        Number.isSafeInteger(suppliedTimestamp) && suppliedTimestamp > 0
+          ? suppliedTimestamp
+          : Date.now(),
+    },
+  };
 }
 
 Deno.serve(async (req: Request) => {
-  // Handle CORS preflight
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
+  if (req.method !== "POST") {
+    return jsonResponse({ success: false, error: "Method not allowed." }, 405);
+  }
+
+  const contentLength = Number(req.headers.get("content-length") ?? "0");
+  if (contentLength > 8_192) {
+    return jsonResponse({ success: false, error: "Request body too large." }, 413);
+  }
 
   try {
-    const body: RegistrationPayload = await req.json();
-
-    // Server-side validation
-    const validationError = validatePayload(body);
-    if (validationError) {
-      return new Response(
-        JSON.stringify({ success: false, error: validationError }),
-        {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        }
+    const rawBody: unknown = await req.json();
+    const validation = validatePayload(rawBody);
+    if (!validation.payload) {
+      return jsonResponse(
+        { success: false, error: validation.error ?? "Invalid registration." },
+        400,
       );
     }
 
-    // Normalize phone
-    const normalizedPhone = body.phone.replace(/[^0-9]/g, "");
+    const supabaseUrl = Deno.env.get("SUPABASE_URL");
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    if (!supabaseUrl || !serviceRoleKey) {
+      return jsonResponse(
+        { success: false, error: "Registration service is not configured." },
+        503,
+      );
+    }
 
-    // Create Supabase admin client with service role key (server-side only)
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, serviceRoleKey);
+    const payload = validation.payload;
 
-    // Check for duplicate phone
-    const { data: existing } = await supabase
-      .from("farmer_profiles")
-      .select("id, phone")
-      .eq("phone", normalizedPhone)
-      .maybeSingle();
-
-    if (existing) {
-      // Update existing record instead of failing
-      const { error: updateError } = await supabase
-        .from("farmer_profiles")
-        .update({
-          full_name: body.full_name.trim(),
-          municipality: body.municipality.trim(),
-          ward_number: body.ward_number,
-          tole_village: (body.tole_village || "").trim(),
-          consent_status: body.consent_status,
-          registered_at: body.registered_at || Date.now(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("phone", normalizedPhone);
-
-          if (updateError) {
-        return new Response(
-          JSON.stringify({
-            success: false,
-            error: "डाटाबेसमा अपडेट गर्न असफल।",
-          }),
-          {
-            status: 500,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          }
-        );
-      }
-
-      return new Response(
-        JSON.stringify({
-          success: true,
-          is_update: true,
-          message: "किसान विवरण अपडेट भयो।",
-        }),
-        {
-          status: 200,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        }
-      );
-    }
-
-    // Insert new farmer record
-    const { data: inserted, error: insertError } = await supabase
+    // Insert-only: an unauthenticated caller must not be able to overwrite
+    // another farmer's profile merely by knowing their phone number.
+    const { data, error } = await supabase
       .from("farmer_profiles")
       .insert({
-        phone: normalizedPhone,
-        full_name: body.full_name.trim(),
-        municipality: body.municipality.trim(),
-        ward_number: body.ward_number,
-        tole_village: (body.tole_village || "").trim(),
-        consent_status: body.consent_status,
-        registered_at: body.registered_at || Date.now(),
-        mpin_hash: "bakaiya_app_no_auth",
+        phone: payload.phone,
+        full_name: payload.full_name,
+        municipality: payload.municipality,
+        ward_number: payload.ward_number,
+        tole_village: payload.tole_village || null,
+        consent_status: payload.consent_status,
+        registered_at: payload.registered_at,
       })
       .select("id")
       .single();
 
-    if (insertError) {
-      // Handle unique constraint violation (race condition)
-      if (insertError.code === "23505") {
-        return new Response(
-          JSON.stringify({
-            success: true,
-            is_update: false,
-            message: "किसान पहिले नै दर्ता भइसकेको छ।",
-          }),
+    if (error) {
+      if (error.code === "23505") {
+        return jsonResponse(
           {
-            status: 200,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          }
+            success: false,
+            already_registered: true,
+            error: "यो मोबाइल नम्बर पहिले नै दर्ता भएको छ।",
+          },
+          409,
         );
       }
-
-      return new Response(
-        JSON.stringify({
-          success: false,
-          error: "डाटाबेसमा दर्ता गर्न असफल।",
-        }),
-        {
-          status: 500,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        }
+      // Do not expose database details or farmer data to public callers.
+      return jsonResponse(
+        { success: false, error: "डाटाबेसमा दर्ता गर्न असफल।" },
+        500,
       );
     }
 
-    return new Response(
-      JSON.stringify({
+    return jsonResponse(
+      {
         success: true,
-        is_update: false,
-        farmer_id: inserted?.id,
+        farmer_id: data.id,
         message: "किसान दर्ता सफल भयो।",
-      }),
-      {
-        status: 201,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      }
+      },
+      201,
     );
-  } catch (err) {
-    return new Response(
-        JSON.stringify({
-        success: false,
-        error: "अनपेक्षित त्रुटि भयो।",
-      }),
-      {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      }
+  } catch {
+    return jsonResponse(
+      { success: false, error: "अनपेक्षित त्रुटि भयो।" },
+      400,
     );
   }
 });
